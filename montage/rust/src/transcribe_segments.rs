@@ -106,7 +106,17 @@ fn json_path(path: &Path) -> PathBuf {
 /// Fichier déjà transcrit lors d'une préparation interrompue (sortie complète de Whisper,
 /// « transcription », ou de Parakeet, « parakeet »).
 fn transcribed(path: &Path, key: &str) -> bool {
-    matches!(crate::util::read_json(json_path(path)), Some(Value::Object(m)) if m.contains_key(key))
+    matches!(read_output(path), Some(Value::Object(m)) if m.contains_key(key))
+}
+
+/// Sortie JSON de whisper-cli ou de Parakeet d'un fichier son. whisper.cpp écrit le texte de chaque
+/// jeton tel quel : un caractère de plusieurs octets coupé entre deux jetons (fréquent hors
+/// alphabet latin, en « -l auto ») y laisse de l'UTF-8 invalide, et il n'échappe pas les caractères
+/// de contrôle. Octets invalides remplacés (U+FFFD), caractères de contrôle remplacés par une espace.
+fn read_output(path: &Path) -> Option<Value> {
+    let bytes = fs::read(json_path(path)).ok()?;
+    let text: String = String::from_utf8_lossy(&bytes).chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    serde_json::from_str(&text).ok()
 }
 
 /// Clé de reprise :
@@ -203,8 +213,13 @@ impl Ctx {
         }
         let (mut words, mut langs) = (BTreeMap::new(), HashMap::new());
         for (path, places, _, _) in &alone {
-            words.extend(self.place_words(&words_of(path)?, places).into_iter().filter(|(_, ws)| !ws.is_empty()));
-            let detected = crate::util::read_json(json_path(path)).and_then(|d| d.pointer("/result/language").and_then(Value::as_str).map(String::from));
+            let Some(found) = words_of(path) else {
+                // Segment laissé tel quel plutôt que d'arrêter la préparation.
+                progress::say(&format!("Sortie de Whisper illisible, segment #{} laissé tel quel : {}.json", places[0].3, paths::display(path)));
+                continue;
+            };
+            words.extend(self.place_words(&found, places).into_iter().filter(|(_, ws)| !ws.is_empty()));
+            let detected = read_output(path).and_then(|d| d.pointer("/result/language").and_then(Value::as_str).map(String::from));
             if let Some(l) = detected {
                 langs.insert(places[0].3, l);
             }
@@ -300,10 +315,10 @@ fn place_in_segment(ws: &mut [(String, f64, f64, f64)], s: f64, e: f64) {
     }
 }
 
-/// Mots de la sortie de Whisper : (texte, temps DTW du début, fin), en secondes du fichier.
-/// Mots de la sortie de Whisper : (texte, temps DTW du début, fin, confiance), en secondes du fichier.
-fn words_of(path: &Path) -> Result<Vec<Found>, String> {
-    let data = crate::util::read_json(json_path(path)).ok_or_else(|| format!("Sortie de Whisper illisible : {}.json", paths::display(path)))?;
+/// Mots de la sortie de Whisper : (texte, temps DTW du début, fin, confiance), en secondes du
+/// fichier ; None si la sortie manque ou reste illisible.
+fn words_of(path: &Path) -> Option<Vec<Found>> {
+    let data = read_output(path)?;
     let mut out = vec![];
     for t in crate::util::arr(&data, "transcription") {
         let tokens: Vec<&Value> = crate::util::arr(t, "tokens").iter().filter(|k| !crate::util::s(k, "text").unwrap_or("").starts_with("[_")).collect();
@@ -317,12 +332,12 @@ fn words_of(path: &Path) -> Result<Vec<Found>, String> {
         let p = tokens.iter().map(|k| crate::util::fd(k, "p", 1.0)).fold(1.0, f64::min);
         out.push((text, a, crate::util::fd(&offsets, "to", 0.0) / 1000.0, p));
     }
-    Ok(out)
+    Some(out)
 }
 
 /// Mots de la sortie de Parakeet d'un morceau (voir words_from).
 fn parakeet_words(path: &Path) -> Result<Vec<Found>, String> {
-    let data = crate::util::read_json(json_path(path)).ok_or_else(|| format!("Sortie de Parakeet illisible : {}.json", paths::display(path)))?;
+    let data = read_output(path).ok_or_else(|| format!("Sortie de Parakeet illisible : {}.json", paths::display(path)))?;
     Ok(words_from(data.get("parakeet").unwrap_or(&Value::Null), 0.0))
 }
 
@@ -679,6 +694,29 @@ pub fn main(_args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whisper_output_with_broken_utf8() {
+        // « 日 » (E6 97 A5) coupé entre deux jetons, et une tabulation brute dans un texte.
+        let dir = std::env::temp_dir().join(format!("am_whisper_json_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("l262.wav");
+        let mut json = br#"{"result":{"language":"ja"},"transcription":[{"text":" "#.to_vec();
+        json.extend_from_slice(&[0xE6, 0x97, 0xA5, b'\t']);
+        json.extend_from_slice(br#"","offsets":{"from":0,"to":500},"tokens":[{"text":" "#);
+        json.extend_from_slice(&[0xE6, 0x97]);
+        json.extend_from_slice(br#"","t_dtw":10,"p":0.9},{"text":""#);
+        json.extend_from_slice(&[0xA5, b'\t']);
+        json.extend_from_slice(br#"","t_dtw":20,"p":0.8}]}]}"#);
+        fs::write(json_path(&wav), &json).unwrap();
+        let ws = words_of(&wav).expect("sortie lue");
+        assert_eq!(ws.len(), 1);
+        assert_eq!(ws[0].0, "日");
+        assert!((ws[0].1 - 0.1).abs() < 1e-9 && (ws[0].3 - 0.8).abs() < 1e-9);
+        assert!(transcribed(&wav, "transcription"));
+        assert!(words_of(&dir.join("absent.wav")).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn foreign_words() {
