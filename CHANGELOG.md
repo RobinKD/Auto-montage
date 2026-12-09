@@ -4,6 +4,14 @@ Chaque version publiée reprend sa section dans ses notes (onglet Releases). Une
 section, le numéro dans `VERSION` et le tag `v<numéro>` poussé publient la version avec ses
 installateurs (voir `packaging/README.md`).
 
+## 1.9.2
+
+- **Préparation qui ne s'arrête plus à la transcription** : quand un passage semblait être dans une
+  autre langue, sa réécoute pouvait produire un fichier que le programme n'arrivait pas à lire
+  (« Sortie de Whisper illisible »), et toute la préparation échouait. Ce fichier est maintenant lu
+  quand même ; s'il reste illisible, le passage garde sa première transcription et la préparation
+  continue.
+
 ## 1.9.1
 
 - **Installation réparée** : la bibliothèque qui fait tourner la transcription (ONNX Runtime) ne
